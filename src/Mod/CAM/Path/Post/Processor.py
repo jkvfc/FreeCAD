@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-# SPDX-FileCopyrightText: 2014 Yorik van Havre <yorik@uncreated.net>
-# SPDX-FileCopyrightText: 2014 sliptonic <shopinthewoods@gmail.com>
-# SPDX-FileCopyrightText: 2022 - 2025 Larry Woestman <LarryWoestman2@gmail.com>
-# SPDX-FileCopyrightText: 2024 Ondsel <development@ondsel.com>
+# SPDX-FileCopyrightText: 2014 Yorik van Havre
+# SPDX-FileCopyrightText: 2014 sliptonic
+# SPDX-FileCopyrightText: 2022 Larry Woestman
+# SPDX-FileCopyrightText: 2024 Ondsel
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 ################################################################################
 #                                                                              #
@@ -54,7 +55,12 @@ from Path.Post.CAMErrors import CAMError, CAMValueError, CAMAttributeError, CAMN
 from Path.Base.MachineState import MachineState
 import Path.Base.FeedRate as PathFeedRate
 import Path.Base.Util as PathUtil
-from Machine.models.machine import MachineFactory, OutputUnits, ToolheadType
+from Machine.models.machine import (
+    MachineFactory,
+    OutputUnits,
+    PrecisionOptions,
+    ToolheadType,
+)
 
 translate = FreeCAD.Qt.translate
 
@@ -66,6 +72,19 @@ if debug:
     Path.Log.trackModule(Path.Log.thisModule())
 else:
     Path.Log.setLevel(Path.Log.Level.INFO, Path.Log.thisModule())
+
+
+def trim_trailing_zeros(value: str) -> str:
+    """Remove insignificant trailing zeros while keeping one decimal place."""
+    if "." not in value:
+        return value
+
+    value = value.rstrip("0").rstrip(".")
+
+    if "." not in value:
+        value += ".0"
+
+    return value
 
 
 def _sanitize_comment(string) -> str:
@@ -319,6 +338,99 @@ def _tool_axis_tilted(placement):
     return not placement.Rotation.multVec(z_up).isEqual(z_up, 1e-6)
 
 
+def _program_placement(job, source):
+    """Where an operation's path goes in the Job's program: its Placement in
+    the document, measured from the Job's zero (Workplane.toProgram). With the
+    zero at the document's origin that is its Placement itself."""
+    from Path.Main import Workplane as PathWorkplane
+
+    return PathWorkplane.toProgram(job, getattr(source, "Placement", None) or FreeCAD.Placement())
+
+
+_CODE_WORD = re.compile(r"([GMT])\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_BLOCK_WORD = re.compile(r"([A-Z])\s*([-+]?(?:\d+\.?\d*|\.\d+))", re.IGNORECASE)
+_BLOCK_COMMENT = re.compile(r"\([^)]*\)|;[^\n]*")
+# A retract to the top of Z travel in machine coordinates, as in G53 G0 Z0
+_BLOCK_RETRACT = re.compile(
+    r"^\s*(?:N\d+\s*)?(?:G0*0\s*)?G53\s*(?:G0*0\s*)?Z\s*\+?(?:0+\.?0*|\.0+)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _code(name):
+    """A G or M code in one spelling: G00 and G0 both give G0. A tool
+    selection such as T6 gives T."""
+    match = _CODE_WORD.fullmatch(name.strip())
+    if not match:
+        return name.upper()
+    if match[1].upper() == "T":
+        return Constants.GCODE_BARE_T[0]
+    return f"{match[1].upper()}{float(match[2]):g}"
+
+
+def _block_codes(text):
+    """The G and M codes and T words of a text block, and whether it holds nothing
+    else that could move the machine down or sideways: no axis word, expression,
+    call or unknown word. A line that retracts to machine Z0 (G53 G0 Z0) is let
+    through."""
+    text = _BLOCK_RETRACT.sub("", _BLOCK_COMMENT.sub(" ", text))
+    codes = []
+    only_codes = not _BLOCK_WORD.sub("", text).strip()
+    for letter, value in _BLOCK_WORD.findall(text):
+        letter = letter.upper()
+        if letter in ("G", "M", "T"):
+            codes.append(f"{letter}{float(value):g}")
+        elif letter not in ("S", "F", "H", "D", "P", "N"):
+            only_codes = False
+    return codes, only_codes
+
+
+# XY before Z after a tool change moves held Z rapids past these and nothing else:
+# they do not move the machine nor change where a Z rapid goes (T is a tool prep).
+# G90 is among them because nothing is held under G91.
+_XY_BEFORE_Z_CROSS = {
+    _code(name)
+    for name in Constants.GCODE_DWELL
+    + Constants.GCODE_PLANE
+    + Constants.GCODE_CYCLE_CANCEL
+    + Constants.GCODE_ABSOLUTE
+    + Constants.GCODE_FEED_UNITS_PER_MIN
+    + Constants.GCODE_RETURN_MODE
+    + Constants.MCODE_SPINDLE_ON
+    + Constants.MCODE_COOLANT_ON
+    + Constants.GCODE_BARE_T
+}
+
+# Before a Z rapid is held, these may also come between the tool change and the
+# operation's first move: they change modes but do not move the machine.
+_XY_BEFORE_Z_PASS = _XY_BEFORE_Z_CROSS | {
+    _code(name)
+    for name in Constants.GCODE_UNITS
+    + Constants.GCODE_FIXTURES
+    + ["G54.1", "G40"]
+    + Constants.GCODE_TOOL_LENGTH_OFFSET
+    + Constants.MCODE_SPINDLE_OFF
+    + Constants.MCODE_COOLANT_OFF
+}
+
+
+def _block_passes(text, allowed=_XY_BEFORE_Z_PASS):
+    """Whether a text block holds only comments and allowed codes."""
+    codes, only_codes = _block_codes(text or "")
+    return only_codes and {_code(code) for code in codes} <= allowed
+
+
+def _blocks_after(texts, allowed=_XY_BEFORE_Z_PASS):
+    """Whether the text blocks all hold only comments and allowed codes, and
+    the distance mode, G90 or G91, that they leave set, or None."""
+    mode = None
+    for text in texts:
+        for code in _block_codes(text or "")[0]:
+            if code in ("G90", "G91"):
+                mode = code
+    return all(_block_passes(text, allowed) for text in texts), mode
+
+
 class PostProcessorFactory:
     """Factory class for creating post processors."""
 
@@ -403,8 +515,14 @@ class PostProcessor:
     # tilted work plane, by RotationStrategy value. The machine selects one;
     # a post that cannot write it refuses. "dwo" commands the rotaries and
     # emits the path in the frame the machine reaches, "twp" declares the
-    # plane and emits the path in plane coordinates.
+    # plane and emits the path in plane coordinates. "post_transform" emits
+    # what "dwo" does with nothing on the control to follow the table, which
+    # is right only when the work offset's zero lies on the rotary axes; a post
+    # lists it where its controls are run that way.
     ROTATION_STRATEGIES = ("dwo", "twp")
+    # Whether this post writes the control's dynamic work offset word itself
+    # (Haas G254). Otherwise under DWO the machine's Post-Rotary Move has to.
+    WRITES_DWO_COMMAND = False
     # The tilted-work-plane command family this post writes for "twp": the
     # control family is what selecting a post means. See
     # Path.Post.TiltedWorkPlane for the dialects.
@@ -709,36 +827,14 @@ class PostProcessor:
                 ),
             },
             {
-                "name": "axis_precision",
+                "name": "trim_trailing_zeros",
                 "scope": SCOPE_MACHINE,
-                "type": "int",
-                "label": translate("CAM", "Axis precision in output"),
-                "default": 2,  # degrees
+                "type": "bool",
+                "label": translate("CAM", "Trim trailing zeros"),
+                "default": False,
                 "help": translate(
                     "CAM",
-                    "Decimals of precision for axis motion",
-                ),
-            },
-            {
-                "name": "feed_precision",
-                "scope": SCOPE_MACHINE,
-                "type": "int",
-                "label": translate("CAM", "Feedrate precision in output"),
-                "default": 3,
-                "help": translate(
-                    "CAM",
-                    "Decimals of precision for feedrate (F)",
-                ),
-            },
-            {
-                "name": "spindle_decimals",
-                "scope": SCOPE_MACHINE,
-                "type": "int",
-                "label": translate("CAM", "Spindle-speed precision in output"),
-                "default": 1,  # rpm
-                "help": translate(
-                    "CAM",
-                    "Decimals of precision for spindle-speed",
+                    "Remove unnecessary trailing zeros from axis and angle values.",
                 ),
             },
             {
@@ -1194,6 +1290,13 @@ class PostProcessor:
                         f"Invalid spindle precision value: {precision.spindle}. Must be non-negative. Using default."
                     )
 
+        # No post-processor property supplies these, so an invalid or missing
+        # machine value falls back to the PrecisionOptions defaults.
+        default_precision = PrecisionOptions()
+        self.values.setdefault("AXIS_PRECISION", default_precision.axis)
+        self.values.setdefault("FEED_PRECISION", default_precision.feed)
+        self.values.setdefault("SPINDLE_DECIMALS", default_precision.spindle)
+
         # Duplicate options
         duplicates = getattr(output_options, "duplicates", object())
         self.values["OUTPUT_DUPLICATE_COMMANDS"] = getattr(duplicates, "commands", True)
@@ -1598,17 +1701,17 @@ class PostProcessor:
     def _expand_spindle_wait(self, postables):
         """Inject G4 dwell after spindle start commands (M3/M4).
 
-        When a spindle has spindle_wait > 0, inserts a G4 pause command
+        When the toolhead has toolhead_wait > 0, inserts a G4 pause command
         after each spindle start command to allow the spindle to reach speed.
 
         Subclasses can override to customize spindle wait behavior.
         """
 
-        spindle = self._machine.get_spindle_by_index(0)
-        if not (spindle and spindle.spindle_wait > 0):
+        toolheads = self._machine.toolheads
+        if not (toolheads and toolheads[0].toolhead_wait > 0):
             return
 
-        wait_time = spindle.spindle_wait
+        wait_time = toolheads[0].toolhead_wait
         for section_name, sublist in postables:
             for item in sublist:
                 if item.path:
@@ -1623,13 +1726,13 @@ class PostProcessor:
     def _expand_coolant_delay(self, postables):
         """Inject G4 dwell after coolant on commands.
 
-        When a spindle has coolant_delay > 0, inserts a G4 pause command
+        When the toolhead has coolant_delay > 0, inserts a G4 pause command
         after each coolant on command.
 
         Subclasses can override to customize coolant delay behavior.
         """
-        spindle = self._machine.get_spindle_by_index(0)  # FIXME: needs to be in .values
-        if not (spindle and spindle.coolant_delay > 0):
+        toolheads = self._machine.toolheads  # FIXME: needs to be in .values
+        if not (toolheads and toolheads[0].coolant_delay > 0):
             return
 
         for section_name, sublist in postables:
@@ -1639,7 +1742,7 @@ class PostProcessor:
                     for cmd in item.path.Commands:
                         new_commands.append(cmd)
                         if cmd.Name in Constants.MCODE_COOLANT_ON:
-                            pause_cmd = Path.Command("G4", {"P": spindle.coolant_delay})
+                            pause_cmd = Path.Command("G4", {"P": toolheads[0].coolant_delay})
                             new_commands.append(pause_cmd)
                     item.path = Path.Path(new_commands)
 
@@ -1750,101 +1853,221 @@ class PostProcessor:
             self.machine_state = None
 
     def _expand_xy_before_z(self, postables):
-        """Decompose first move after tool change into XY then Z.
+        """Move to XY before Z after a tool change.
 
-        When machine processing.xy_before_z_after_tool_change is True,
-        splits the first move command after a tool change into two moves:
-        first XY positioning, then Z plunge. This is a safety feature to
-        prevent plunging into the workpiece before positioning.
+        When machine processing.xy_before_z_after_tool_change is True, the
+        tool change is taken to leave the tool at a safe height, so the Z
+        rapids after it are moves down. They are held back until the first XY
+        rapid, which goes first. A rapid with Z and other axes is split: the
+        rest goes where it is, the Z part is held. Rotary axes move at the
+        safe height, with the XY rapid or on their own.
+
+        Wherever that is not certain, the order is kept: the held Z rapids go
+        out where they were and nothing more is moved until the next tool
+        change. That happens at
+        - a Z rapid that goes up from the one held before it,
+        - a feed move, a probe or any other move that is not a rapid,
+        - a command not in _XY_BEFORE_Z_CROSS once a Z rapid is held (G91,
+          G43, a fixture, ...), or not in _XY_BEFORE_Z_PASS before that
+          (G28, G53, M0, ...),
+        - a text block with anything in it but comments, a retract to machine
+          Z0 (G53 G0 Z0) and the codes of _XY_BEFORE_Z_PASS, including the
+          blocks the post adds later: post tool change and the tool length
+          offset after each M6, tool return, post fixture and post
+          operation, and pre/post rotary around each rapid with A, B or C
+          (to _XY_BEFORE_Z_CROSS when a held Z would cross them),
+        - a rapid with W, which runs along Z, or any rapid under G91.
+        A warning names the text blocks that keep the order.
+        An M6 for the tool already selected, a tool controller that only
+        changes the spindle, and the NO_TOOL_CHANGE format are not tool
+        changes; the first M6 of each output file is one. It runs before
+        _expand_translate_rapids, while rapids are still G0.
 
         Subclasses can override to customize post-tool-change move ordering.
         """
-        if not self.values["XY_BEFORE_Z_AFTER_TOOL_CHANGE"]:
+        if (
+            not self.values["XY_BEFORE_Z_AFTER_TOOL_CHANGE"]
+            or self._tool_change_format() == Constants.ToolChangeFormat.NO_TOOL_CHANGE
+        ):
             return
 
         Path.Log.debug("Processing XY before Z after tool change")
+
+        # What the post adds later: after each M6 (the post tool change block
+        # and the tool length offset, as _expand_tool_change puts them), after
+        # a tool controller, fixture or operation, and around each rapid with
+        # A, B or C
+        def after_m6(item, m6):
+            texts = [self.values.get("POST_TOOL_CHANGE")]
+            if self.values.get("OUTPUT_TOOL_LENGTH_OFFSET") and "T" in m6.Parameters:
+                texts += [
+                    cmd.Annotations.get(Constants.ANNOT_AS_IS) or cmd.toGCode()
+                    for cmd in self._expand_tool_length_offset_post_command(item, m6)
+                ]
+            return texts
+
+        after_item = {
+            "tool_controller": [self.values.get("TOOL_RETURN")],
+            "fixture": [self.values.get("POST_FIXTURE_CHANGE")],
+            "operation": [self.values.get("POST_OPERATION")],
+        }
+        rotary_blocks = [self.values.get("PRE_ROTARY_MOVE"), self.values.get("POST_ROTARY_MOVE")]
+        rotary_blocks_pass, rotary_mode = _blocks_after(rotary_blocks)
+        rotary_blocks_cross = _blocks_after(rotary_blocks, _XY_BEFORE_Z_CROSS)[0]
+        # What goes with the XY part of a split rapid; W runs along Z
+        level = ("X", "Y", "U", "V", "A", "B", "C")
+        warned = set()
+
+        def warn(text):
+            # Once for each set of codes: a work plane block, say, differs only in its numbers
+            codes = tuple(_block_codes(text)[0])
+            if codes not in warned:
+                warned.add(codes)
+                text = " ".join(text.split())
+                Path.Log.warning(
+                    f"XY Before Z After Tool Change: order kept, the post writes '{text}'"
+                    " before the first XY move"
+                )
+
+        def text_block(text):
+            """Follow the modes and tools a text block of the post sets, and keep
+            the order from a block that does not pass."""
+            nonlocal incremental, tool, prepped, tool_change_seen
+            for code in _block_codes(text or "")[0]:
+                if code in ("G90", "G91"):
+                    incremental = code == "G91"
+                elif code == "M6":
+                    tool = prepped = None
+                elif code.startswith("T"):
+                    prepped = float(code[1:])
+            if tool_change_seen and not _block_passes(text):
+                tool_change_seen = False
+                warn(text)
+
+        def tool_change(number):
+            nonlocal tool, prepped
+            new = number is None or number != tool
+            tool = prepped = number
+            return new
+
+        # A section is a file of its own when the output is split
         for section_name, sublist in postables:
-            # Track whether we just saw a tool change
+            tool = None
+            prepped = None
+            incremental = False
             tool_change_seen = False
 
-            for item in sublist:
-                if item.item_type == "tool_controller":
-                    tool_change_seen = True
-                    Path.Log.debug(f"Tool change detected: T{item.data['tool_number']}")
-                    continue
+            # An operation under several fixtures is one Postable, listed once for each:
+            # a changed path goes on a new Postable at this place in the list only
+            for index, item in enumerate(sublist):
+                if item.item_type == "str":
+                    text_block(item.data.get("str", ""))
 
-                if item.path:
+                elif item.path:
+                    commands = item.path.Commands
                     new_commands = []
-                    first_move_processed = False
+                    held_z = []
 
-                    for cmd in item.path.Commands:
-                        # Check if this is a tool change command (M6)
-                        if cmd.Name in Constants.MCODE_TOOL_CHANGE:
-                            new_commands.append(cmd)
-                            tool_change_seen = True
-                            first_move_processed = False
-                            Path.Log.debug("M6 tool change detected in operation")
-                            continue
+                    for cmd in commands:
+                        if cmd.Name in Constants.GCODE_DISTANCE_MODE:
+                            incremental = cmd.Name in Constants.GCODE_INCREMENTAL
+                        elif cmd.Name.startswith(Constants.GCODE_BARE_T[0]):
+                            word = _CODE_WORD.fullmatch(cmd.Name)
+                            prepped = float(word[2]) if word else None
+                        if rotary_mode and cmd.Parameters.keys() & {"A", "B", "C"}:
+                            incremental = rotary_mode == "G91"
 
-                        # Check if this is the first move after tool change
-                        if (
-                            tool_change_seen
-                            and not first_move_processed
-                            and cmd.Name in Constants.GCODE_MOVE_ALL
-                        ):
-                            # Check if this move has both XY and Z components
-                            has_xy = "X" in cmd.Parameters or "Y" in cmd.Parameters
-                            has_z = "Z" in cmd.Parameters
+                        if cmd.Name.startswith("("):
+                            pass
 
-                            if has_xy and has_z:
-                                Path.Log.debug(
-                                    f"Decomposing first move after tool change: {cmd.Name}"
-                                )
+                        elif cmd.Name in Constants.MCODE_TOOL_CHANGE:
+                            holding = bool(held_z)
+                            new_commands.extend(held_z)
+                            held_z = []
+                            if tool_change(cmd.Parameters.get("T", prepped)):
+                                tool_change_seen = True
+                            elif holding:
+                                tool_change_seen = False
+                            for text in after_m6(item, cmd):
+                                text_block(text)
 
-                                # Create XY-only move (first)
-                                xy_params = {}
-                                for param in ["X", "Y", "A", "B", "C"]:
-                                    if param in cmd.Parameters:
-                                        xy_params[param] = cmd.Parameters[param]
+                        elif not tool_change_seen:
+                            pass
 
-                                if xy_params:
-                                    xy_cmd = Path.Command(cmd.Name, xy_params)
-                                    new_commands.append(xy_cmd)
-                                    Path.Log.debug(f"  XY move: {cmd.Name} {xy_params}")
+                        elif cmd.Name in Constants.GCODE_MOVE_RAPID:
+                            params = cmd.Parameters
+                            z = params.get("Z")
+                            rotary_ok = not params.keys() & {"A", "B", "C"} or (
+                                rotary_blocks_cross
+                                if held_z or z is not None
+                                else rotary_blocks_pass
+                            )
+                            if (
+                                not incremental
+                                and "W" not in params
+                                and (z is None or not held_z or z <= held_z[-1].Parameters["Z"])
+                                and rotary_ok
+                            ):
+                                if z is not None:
+                                    rest = {k: v for k, v in params.items() if k != "Z"}
+                                    if rest.keys() & set(level):
+                                        new_commands.append(
+                                            Path.Command(cmd.Name, rest, cmd.Annotations)
+                                        )
+                                        z_params = {
+                                            k: v for k, v in params.items() if k not in level
+                                        }
+                                        cmd = Path.Command(cmd.Name, z_params, cmd.Annotations)
+                                    held_z.append(cmd)
+                                else:
+                                    new_commands.append(cmd)
+                                if "X" in params or "Y" in params:
+                                    new_commands.extend(held_z)
+                                    held_z = []
+                                    tool_change_seen = False
+                                continue
 
-                                # Create Z-only move (second)
-                                z_params = {"Z": cmd.Parameters["Z"]}
-                                # Preserve other non-XY parameters (like F, S, etc.)
-                                for param in cmd.Parameters:
-                                    if param not in ["X", "Y", "Z", "A", "B", "C"]:
-                                        z_params[param] = cmd.Parameters[param]
+                            if not rotary_ok:
+                                warn(" ".join(text for text in rotary_blocks if text))
+                            new_commands.extend(held_z)
+                            held_z = []
+                            tool_change_seen = False
 
-                                z_cmd = Path.Command(cmd.Name, z_params)
-                                new_commands.append(z_cmd)
-                                Path.Log.debug(f"  Z move: {cmd.Name} {z_params}")
+                        elif _code(cmd.Name) in (
+                            _XY_BEFORE_Z_CROSS if held_z else _XY_BEFORE_Z_PASS
+                        ) and not (cmd.Parameters.keys() & {*level, "Z", "W"}):
+                            pass
 
-                                first_move_processed = True
-                                tool_change_seen = False  # Reset after decomposing the move
-                            else:
-                                # Move doesn't have both XY and Z, just add it as-is
-                                new_commands.append(cmd)
-                                if has_xy or has_z:
-                                    first_move_processed = True
-                                    tool_change_seen = False  # Reset after processing any move
                         else:
-                            # Not the first move or not a move command
-                            new_commands.append(cmd)
+                            new_commands.extend(held_z)
+                            held_z = []
+                            tool_change_seen = False
 
-                    if len(new_commands) != len(item.path.Commands):
-                        item.path = Path.Path(new_commands)
+                        new_commands.append(cmd)
+
+                    if held_z:
+                        new_commands.extend(held_z)
+                        tool_change_seen = False
+
+                    if len(new_commands) != len(commands) or any(
+                        new is not old for new, old in zip(new_commands, commands)
+                    ):
+                        sublist[index] = replace(item, path=Path.Path(new_commands))
                         Path.Log.debug(f"Updated path for {item.label}")
+
+                for text in after_item.get(item.item_type, []):
+                    text_block(text)
 
     def _expand_bcnc_commands(self, postables):
         """Inject or remove bCNC block annotation commands.
 
         When OUTPUT_BCNC is True, injects bCNC block-name, block-expand,
-        and block-enable commands at the start of each operation's path,
-        and stores postamble commands for later insertion.
+        and block-enable commands before the prefix lines ("Header"), each
+        tool change, each Job fixture and each operation, and stores
+        postamble commands for later insertion. The fixture selection and the
+        pose change that a work plane adds are in the block of their operation.
+
+        Returns the new postable list. The caller must keep the result.
 
         When OUTPUT_BCNC is False, removes any existing bCNC commands.
 
@@ -1860,24 +2083,56 @@ class PostProcessor:
         if output_bcnc:
             Path.Log.debug("Creating bCNC commands")
 
-            def insert_op_bcnc(section_name: str, item, section_state: dict):
-                if item.item_type == "operation" and item.path:
+            def block_header(name: str):
+                return self._make_postable(
+                    "Post: bCNC block",
+                    [
+                        Path.Command(f"(Block-name: {name})", {}, {"bcnc": "block_start"}),
+                        Path.Command("(Block-expand: 0)", {}, {"bcnc": "block_meta"}),
+                        Path.Command("(Block-enable: 1)", {}, {"bcnc": "block_meta"}),
+                    ],
+                )
 
-                    new_postable = self._make_postable(
-                        "Post: bCNC preop",
-                        [
-                            Path.Command(
-                                f"(Block-name: {item.label})", {}, {"bcnc": "block_start"}
-                            ),
-                            Path.Command("(Block-expand: 0)", {}, {"bcnc": "block_meta"}),
-                            Path.Command("(Block-enable: 1)", {}, {"bcnc": "block_meta"}),
-                        ],
-                    )
-                    return 1, [new_postable]
-                else:
-                    return None, None
+            def next_operation(sublist, start):
+                for later in sublist[start:]:
+                    if later.item_type == "operation":
+                        return later
+                return None
 
-            # Create bCNC postamble commands
+            new_sections = []
+            for section_name, sublist in postables:
+                new_sublist = []
+                # The lines before the first item of the Job: safety block, header, preamble
+                has_prefix = bool(sublist) and sublist[0].label.startswith("Post: ")
+                header_done = not has_prefix
+                # True while the setup items of the next operation go by
+                in_setup = False
+                for index, item in enumerate(sublist):
+                    if not header_done and item.label != "Post: start optimizable":
+                        # after the marker, which must stay first
+                        new_sublist.append(block_header("Header"))
+                        header_done = True
+
+                    if item.data.get(Constants.DATA_OPERATION_SETUP):
+                        # The fixture selection and the pose change of an operation
+                        # are in the block of that operation
+                        operation = next_operation(sublist, index)
+                        if not in_setup and operation is not None and operation.path:
+                            new_sublist.append(block_header(operation.label))
+                            in_setup = True
+                    elif item.item_type == "operation":
+                        if not in_setup and item.path:
+                            new_sublist.append(block_header(item.label))
+                        in_setup = False
+                    elif item.item_type in ("tool_controller", "fixture") and item.path:
+                        # As in the legacy post: a block for each tool change and
+                        # each fixture, so that a disabled operation block does
+                        # not remove the tool change of the next operation
+                        new_sublist.append(block_header(item.label))
+
+                    new_sublist.append(item)
+                new_sections.append((section_name, new_sublist))
+
             # Store bCNC postamble commands for later insertion
             self._bcnc_postamble_commands = [
                 Path.Command("(Block-name: post_amble)", {}, {"bcnc": "postamble_start"}),
@@ -1885,7 +2140,7 @@ class PostProcessor:
                 Path.Command("(Block-enable: 1)", {}, {"bcnc": "postamble_meta"}),
             ]
 
-            return self._edit_postable_list(postables, insert_op_bcnc)
+            return new_sections
 
         else:
             Path.Log.debug("Removing existing bCNC commands")
@@ -1908,9 +2163,10 @@ class PostProcessor:
     def _expand_tool_length_offset_post_command(self, item, command):
         """override in a PP if your TLO is different.
         return a list of Path.Commands
+        _expand_xy_before_z also calls it, to see what will follow each M6:
+        return the commands and change nothing else.
         """
         tool_num = command.Parameters["T"]
-        Path.Log.debug(f"Added G43 H{tool_num} after M6 in operation {item.label}")
         return [Path.Command("G43", {"H": tool_num}, {Constants.ANNOT_ADDED_TLO: True})]
 
     def _expand_tool_change(self, postables):
@@ -2111,16 +2367,6 @@ class PostProcessor:
                 job=self._job,
                 operation=item.source,
             )
-        if strategy == RotationStrategy.POST_TRANSFORM:
-            raise CAMValueError(
-                translate(
-                    "CAM",
-                    "{op} is on a tilted work plane, and machine '{machine}' declares the "
-                    "post-transform strategy, which is not available yet.",
-                ).format(op=item.label, machine=name),
-                job=self._job,
-                operation=item.source,
-            )
         if strategy.value not in self.ROTATION_STRATEGIES:
             raise CAMValueError(
                 translate(
@@ -2135,7 +2381,10 @@ class PostProcessor:
 
     def _format_angle(self, value):
         precision = self.values["AXIS_PRECISION"]
-        return f"{float(value):.{precision}f}"
+        formatted = f"{float(value):.{precision}f}"
+        if self.values.get("TRIM_TRAILING_ZEROS", False):
+            return trim_trailing_zeros(formatted)
+        return formatted
 
     def _plane_postables(self, key, placement=None):
         """Postables for one tilted-work-plane line: TWP_DECLARE, TWP_ALIGN or
@@ -2238,6 +2487,16 @@ class PostProcessor:
                 items.extend(self._plane_postables("TWP_ALIGN"))
         if rotaries_move:
             items.extend(self._rotary_block_postables("POST_ROTARY_MOVE"))
+        return items
+
+    @staticmethod
+    def _operation_setup(items):
+        """Mark items as the setup of the operation that follows them: the
+        fixture selection and the pose change that the operation's work plane
+        needs. They belong to that operation, and anything that groups the
+        output by operation (the bCNC blocks) must keep them with it."""
+        for item in items:
+            item.data[Constants.DATA_OPERATION_SETUP] = True
         return items
 
     def _operations_to_post(self):
@@ -2383,19 +2642,27 @@ class PostProcessor:
         """
         from Path.Base.Generator import rotation
         from Machine.models.machine import RotationStrategy
+        from Path.Main import Workplane as PathWorkplane
 
         machine = self._machine
         strategy = self._rotation_strategy()
         chain = rotation.build_kinematic_chain(machine) if strategy is not None else []
+        # the zero turned from the machine table's axes
+        if strategy is not None and not PathWorkplane.zeroPlacement(self._job).Rotation.isSame(
+            FreeCAD.Rotation(), 1e-9
+        ):
+            self._refuse_turned_zero_on_rotary_machine()
 
         def placement_of(item):
-            """The operation's frame, or None for anything that is not an
-            operation. Without a rotary machine an unframed operation is
-            None too, so a three-axis Job passes through untouched."""
+            """The operation's frame in the program, measured from the Job's
+            zero, or None for anything that is not an operation. Without a
+            rotary machine an unframed operation is None too, so a three-axis
+            Job with its zero at the document's origin passes through
+            untouched."""
             src = item.source
             if src is None or item.item_type != "operation":
                 return None
-            placement = getattr(src, "Placement", None) or FreeCAD.Placement()
+            placement = _program_placement(self._job, src)
             if strategy is None and placement.isIdentity(1e-9):
                 return None
             return placement
@@ -2437,7 +2704,9 @@ class PostProcessor:
                 placement = placement_of(item)
                 if placement is None:
                     if fixture_change:
-                        new_items.append(self._fixture_postable(fixture_change))
+                        new_items.extend(
+                            self._operation_setup([self._fixture_postable(fixture_change)])
+                        )
                         selected = fixture_change
                     new_items.append(item)
                     continue
@@ -2447,7 +2716,9 @@ class PostProcessor:
                     if tilted:
                         self._refuse_without_rotary_axes(item)
                     if fixture_change:
-                        new_items.append(self._fixture_postable(fixture_change))
+                        new_items.extend(
+                            self._operation_setup([self._fixture_postable(fixture_change)])
+                        )
                         selected = fixture_change
                     item.path = PathUtil.applyPlacementToPath(placement, item.path)
                     new_items.append(item)
@@ -2465,14 +2736,16 @@ class PostProcessor:
                 if (frame, angles) != pose or fixture_change:
                     rotaries_move = pose is None or angles != pose[1]
                     new_items.extend(
-                        self._pose_change_postables(
-                            strategy,
-                            placement,
-                            positions,
-                            declared,
-                            rotaries_move,
-                            fixture_change,
-                            dict(pose[1]) if pose else None,
+                        self._operation_setup(
+                            self._pose_change_postables(
+                                strategy,
+                                placement,
+                                positions,
+                                declared,
+                                rotaries_move,
+                                fixture_change,
+                                dict(pose[1]) if pose else None,
+                            )
                         )
                     )
                     if fixture_change:
@@ -2501,6 +2774,22 @@ class PostProcessor:
                 new_items.extend(self._plane_postables("TWP_CANCEL"))
             result.append((section_name, new_items))
         return result
+
+    def _refuse_turned_zero_on_rotary_machine(self):
+        """A zero moved from the document's origin is a shift: each plane and
+        each path is measured from it, the rotary positions solved as before.
+        A zero turned from the document's axes would have them solved against
+        its axes rather than the table's, so it is refused on a rotary
+        machine."""
+        raise CAMValueError(
+            translate(
+                "CAM",
+                "{job}'s zero is turned from the document's axes. Machine '{machine}' has "
+                "rotary axes, whose positions are solved against the table: turn the zero "
+                "back square to the document's axes.",
+            ).format(job=self._job.Label, machine=self._machine.name),
+            job=self._job,
+        )
 
     def _expand_rotary_move(self, postables):
         """Wrap any commands that have ABC axis
@@ -2932,11 +3221,10 @@ class PostProcessor:
                 section.extend(trailing)
 
     def _expand_bcnc_postamble(self, postables) -> None:
-        """Append bCNC postamble to the last section only.
+        """Append the bCNC postamble block header to each section.
 
-        bCNC postamble tracks global state across all sections; proper
-        per-section bCNC support in split mode requires per-section
-        tracking (future work).
+        Call this before _expand_trailing_lines, so that the block
+        contains the post_job and postamble lines.
         """
         if self._bcnc_postamble_commands:
             for _, sections in postables:
@@ -3029,6 +3317,9 @@ class PostProcessor:
 
         self._expand_prefix(postables)
         # postables = self._expand_pre_job(postables) # FIXME: need an item for a job, handled by _expand_prefix for now
+        # After _expand_prefix: the Header block contains the prefix lines
+        # Before _expand_pre_item: a bCNC block header comes before the pre-item lines
+        postables = self._expand_bcnc_commands(postables)
         postables = self._expand_pre_item(postables)
 
         self._expand_rapid_feed(postables)
@@ -3037,17 +3328,15 @@ class PostProcessor:
         self._expand_split_arcs(postables)
         self._expand_spindle_wait(postables)
         self._expand_coolant_delay(postables)
-        self._expand_translate_rapids(postables)
         self._expand_xy_before_z(postables)
-        self._expand_bcnc_commands(postables)
+        self._expand_translate_rapids(postables)
         self._expand_tool_change(postables)
 
         postables = self._expand_post_item(postables)
+        # Before _expand_trailing_lines: the bCNC block contains the post_job and postamble lines
+        self._expand_bcnc_postamble(postables)
         self._expand_trailing_lines(postables)
         self._expand_rotary_move(postables)
-
-        # must be last expansion
-        self._expand_bcnc_postamble(postables)
 
         # must be after all expansions
         self._optimize_duplicates_doubles(postables)
@@ -3199,6 +3488,8 @@ class PostProcessor:
 
         postables = self._buildPostList()
         Path.Log.debug(f"postables {postables}")
+        # each operation from its work plane's frame, measured from the Job's zero, as export2 does
+        postables = self._expand_workplane_frames(postables)
 
         Path.Log.debug(f"postables count: {len(postables)}")
 
@@ -3438,25 +3729,85 @@ class PostProcessor:
     def _rotation_sanity_checks(self, job):
         """Warn when this program will move the rotary axes between operations
         and the machine's Pre-Rotary Move block is empty: nothing then brings
-        the tool clear of the part before the table turns."""
+        the tool clear of the part before the table turns. Under DWO, warn when
+        nothing tells the control to follow the table; under post transform,
+        say where the work offset's zero has to be."""
+        from Machine.models.machine import RotationStrategy
+
         machine = getattr(self, "_machine", None)
         if machine is None or not getattr(machine, "has_rotary_axes", False):
             return []
-        if (getattr(self, "values", {}).get("PRE_ROTARY_MOVE") or "").strip():
-            return []
-        if not self._rotaries_move_between_operations(job):
-            return []
-        return [
-            self._create_squawk(
-                "WARNING",
-                translate(
-                    "CAM",
-                    "The rotary axes move between operations and the Pre-Rotary Move property "
-                    "of machine '{machine}' is empty. Put the moves that bring the tool clear "
-                    "of the part there, in machine coordinates (for example G53 G0 Z0).",
-                ).format(machine=machine.name),
+        values = getattr(self, "values", {})
+        squawks = []
+        if not (values.get("PRE_ROTARY_MOVE") or "").strip():
+            if self._rotaries_move_between_operations(job):
+                squawks.append(
+                    self._create_squawk(
+                        "WARNING",
+                        translate(
+                            "CAM",
+                            "The rotary axes move between operations and the Pre-Rotary Move "
+                            "property of machine '{machine}' is empty. Put the moves that bring "
+                            "the tool clear of the part there, in machine coordinates (for "
+                            "example G53 G0 Z0).",
+                        ).format(machine=machine.name),
+                    )
+                )
+
+        strategy = machine.kinematics.rotation_strategy
+        if (
+            strategy == RotationStrategy.DWO
+            and not self.WRITES_DWO_COMMAND
+            and not (values.get("POST_ROTARY_MOVE") or "").strip()
+            and self._tilted_operation_fixtures(job)
+        ):
+            squawks.append(
+                self._create_squawk(
+                    "WARNING",
+                    translate(
+                        "CAM",
+                        "Machine '{machine}' uses the DWO rotation strategy and its Post-Rotary "
+                        "Move property is empty. The control has to be told to recompute the "
+                        "work offset after the rotary axes move: put that command there (G54.2 "
+                        "P1 on a Fanuc, or the call to a macro that does it).",
+                    ).format(machine=machine.name),
+                )
             )
-        ]
+        elif strategy == RotationStrategy.POST_TRANSFORM:
+            fixtures = self._tilted_operation_fixtures(job)
+            if fixtures:
+                squawks.append(
+                    self._create_squawk(
+                        "NOTE",
+                        translate(
+                            "CAM",
+                            "Machine '{machine}' uses the post transform rotation strategy: the "
+                            "path is rotated about the work offset's zero and the control applies "
+                            "no pivot offset. Set that zero ({fixtures}) on the rotary axis "
+                            "centerline: anywhere else the cuts land off by its distance from "
+                            "the axis.",
+                        ).format(machine=machine.name, fixtures=", ".join(fixtures)),
+                    )
+                )
+        return squawks
+
+    def _tilted_operation_fixtures(self, job):
+        """The work offsets the tilted operations run in: each one's work plane
+        Fixture, else the Job's Fixtures."""
+        import Path.Dressup.Utils as PathDressup
+        import Path.Main.Workplane as PathWorkplane
+
+        fixtures = []
+        for op in self._operations_to_post():
+            base = PathDressup.baseOp(op)
+            placement = getattr(base, "Placement", None)
+            if placement is None or not _tool_axis_tilted(placement):
+                continue
+            plane_fixture = PathWorkplane.fixtureOf(getattr(base, "Workplane", None))
+            for fixture in [plane_fixture] if plane_fixture else job.Fixtures:
+                if fixture.upper() not in fixtures:
+                    fixtures.append(fixture.upper())
+        return fixtures
 
     def _tool_change_sanity_checks(self, job):
         """Warns:
@@ -3827,10 +4178,12 @@ class PostProcessor:
 
         def format_axis_param(value):
             """Format axis parameter with unit conversion and precision."""
-
             converted_value = _convert_axis_param(value)
             precision = self.values["AXIS_PRECISION"]
-            return f"{converted_value:.{precision}f}"
+            formatted = f"{converted_value:.{precision}f}"
+            if self.values.get("TRIM_TRAILING_ZEROS", False):
+                return trim_trailing_zeros(formatted)
+            return formatted
 
         def format_feed_param(value):
             """Format feed parameter with speed precision and unit conversion."""
@@ -3943,8 +4296,10 @@ class PostProcessor:
         # (a helix carries its pitch in the axis word), and LinuxCNC and Fanuc
         # refuse it. The plane follows G17 G18 G19 in the path and in the
         # text blocks the post emits as written; the default is G17.
+        # An arc that lost its repeated G2 word is still an arc.
         normal_word = None
-        if command_name in Constants.GCODE_MOVE_ARC:
+        motion = command_name or (self.machine_state.Motion if self.machine_state else None)
+        if motion in Constants.GCODE_MOVE_ARC:
             plane = self.machine_state.Plane if self.machine_state else "G17"
             normal_word = Constants.ARC_CENTER_WORD_NORMAL_TO_PLANE.get(plane)
 
@@ -4237,7 +4592,7 @@ class WrapperPost(PostProcessor):
 
         self._refuse_tilted_operations()
         postables = self._buildPostList()
-        self._place_operations(postables)
+        self._place_operations(postables, self._job)
         Path.Log.debug(f"postables count: {len(postables)}")
 
         g_code_sections = []
@@ -4274,18 +4629,20 @@ class WrapperPost(PostProcessor):
                 )
 
     @staticmethod
-    def _place_operations(postables):
+    def _place_operations(postables, job=None):
         """An operation on a work plane stores its path in the plane's frame;
-        a legacy script reads the path it is given as world coordinates. Place
-        each one, as the current posts do in _expand_workplane_frames."""
+        a legacy script reads the path it is given as program coordinates,
+        measured from the Job's zero. Place each one, as the current posts do
+        in _expand_workplane_frames."""
         for _, items in postables:
             for item in items:
                 if item.item_type != "operation" or item.source is None:
                     continue
-                placement = getattr(item.source, "Placement", None)
-                if placement is not None and not placement.isIdentity(1e-9):
+                placement = _program_placement(job, item.source)
+                if not placement.isIdentity(1e-9):
                     item.path = PathUtil.applyPlacementToPath(placement, item.path)
-                    item.data["placed"] = True
+                # placed, even where the zero cancels its Placement: the script is not to apply it
+                item.data["placed"] = True
 
     @property
     def tooltip(self):

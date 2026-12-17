@@ -787,6 +787,9 @@ public:
     /// Get the home path of the application.
     static std::string getHomePath();
 
+    /// Get the absolute path of the running executable.
+    static std::string getExecutablePath();
+
     /// Get the exectuable name of the application.
     static std::string getExecutableName();
 
@@ -994,7 +997,7 @@ private:
 
     /* Private Init, Destruct, and Access methods */
     static void initConfig(int argc, char ** argv);
-    static void initCrashReporter();
+    static void initCrashReporter(bool installHandlers);
     static void initApplication();
     static void logStatus();
     // the one and only pointer to the application object
